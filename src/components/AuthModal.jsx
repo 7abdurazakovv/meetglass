@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { X, Mail, Phone, Chrome, ShieldCheck } from 'lucide-react';
 import {
   getFirebaseServices,
@@ -24,6 +24,17 @@ export default function AuthModal({ onClose, onAuthSuccess }) {
   const [loading, setLoading] = useState(false);
 
   const { auth, isConfigured } = getFirebaseServices();
+
+  useEffect(() => {
+    return () => {
+      if (window.recaptchaVerifier) {
+        try {
+          window.recaptchaVerifier.clear();
+        } catch {}
+        window.recaptchaVerifier = null;
+      }
+    };
+  }, []);
 
   const handleGoogleSignIn = async () => {
     setError('');
@@ -99,6 +110,12 @@ export default function AuthModal({ onClose, onAuthSuccess }) {
       const confirmation = await signInWithPhoneNumber(auth, phone, window.recaptchaVerifier);
       setConfirmationResult(confirmation);
     } catch (err) {
+      if (window.recaptchaVerifier) {
+        try {
+          window.recaptchaVerifier.clear();
+        } catch {}
+        window.recaptchaVerifier = null;
+      }
       setError(err.message);
     } finally {
       setLoading(false);
@@ -108,6 +125,7 @@ export default function AuthModal({ onClose, onAuthSuccess }) {
   const handleVerifyOtp = async (e) => {
     e.preventDefault();
     if (!confirmationResult) return;
+    setError('');
     try {
       setLoading(true);
       const res = await confirmationResult.confirm(otp);

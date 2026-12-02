@@ -175,7 +175,7 @@ export default function ControlBar({
           className={`flex h-11 w-11 items-center justify-center rounded-full transition ${
             screenSharing
               ? 'bg-sky-400 text-slate-950 shadow-lg shadow-sky-400/30'
-              : 'bg-white/12 text-white hover:bg-white/20'
+              : 'bg-white/[0.12] text-white hover:bg-white/20'
           }`}
         >
           <MonitorUp className="w-5 h-5" />
@@ -185,7 +185,7 @@ export default function ControlBar({
         <button
           onClick={onStartWhiteboardShare}
           title="Taqdimot doskasini ulashish"
-          className="hidden sm:flex h-11 w-11 items-center justify-center rounded-full bg-white/12 text-white hover:bg-white/20 transition"
+          className="hidden sm:flex h-11 w-11 items-center justify-center rounded-full bg-white/[0.12] text-white hover:bg-white/20 transition"
         >
           <Presentation className="w-5 h-5" />
         </button>
@@ -195,7 +195,7 @@ export default function ControlBar({
           onClick={() => setReactionPickerOpen((v) => !v)}
           title="Reaksiya yuborish"
           className={`flex h-11 w-11 items-center justify-center rounded-full transition ${
-            reactionPickerOpen ? 'bg-amber-400 text-slate-950' : 'bg-white/12 text-white hover:bg-white/20'
+            reactionPickerOpen ? 'bg-amber-400 text-slate-950' : 'bg-white/[0.12] text-white hover:bg-white/20'
           }`}
         >
           <Smile className="w-5 h-5" />
@@ -206,7 +206,7 @@ export default function ControlBar({
           onClick={onToggleCaptions}
           title="Jonli subtitrlar"
           className={`flex h-11 w-11 items-center justify-center rounded-full transition ${
-            captionsOn ? 'bg-sky-400 text-slate-950' : 'bg-white/12 text-white hover:bg-white/20'
+            captionsOn ? 'bg-sky-400 text-slate-950' : 'bg-white/[0.12] text-white hover:bg-white/20'
           }`}
         >
           <Subtitles className="w-5 h-5" />
@@ -217,7 +217,7 @@ export default function ControlBar({
           onClick={onToggleHand}
           title="Qo'l ko'tarish"
           className={`flex h-11 w-11 items-center justify-center rounded-full transition ${
-            handRaised ? 'bg-amber-400 text-slate-950' : 'bg-white/12 text-white hover:bg-white/20'
+            handRaised ? 'bg-amber-400 text-slate-950' : 'bg-white/[0.12] text-white hover:bg-white/20'
           }`}
         >
           <Hand className="w-5 h-5" />
@@ -228,7 +228,7 @@ export default function ControlBar({
           onClick={onToggleMoreMenu}
           title="Qo'shimcha (Chat, AI, Kalendar, Ishtirokchilar)"
           className={`flex h-11 w-9 items-center justify-center rounded-full transition ${
-            moreMenuOpen ? 'bg-white/25 text-white' : 'bg-white/12 text-white hover:bg-white/20'
+            moreMenuOpen ? 'bg-white/25 text-white' : 'bg-white/[0.12] text-white hover:bg-white/20'
           }`}
         >
           <MoreVertical className="w-5 h-5" />

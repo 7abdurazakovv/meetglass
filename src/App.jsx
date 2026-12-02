@@ -39,6 +39,13 @@ function generateRoomCode() {
   return `${part()}-${part()}-${part()}`;
 }
 
+function formatLocalIso(date) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 function getWeekDays(offsetWeeks = 0) {
   const now = new Date();
   const day = now.getDay();
@@ -52,7 +59,7 @@ function getWeekDays(offsetWeeks = 0) {
     return {
       label,
       dateNum: d.getDate(),
-      iso: d.toISOString().slice(0, 10),
+      iso: formatLocalIso(d),
       fullLabel: d.toLocaleDateString('en-US', { weekday: 'short', day: 'numeric', month: 'short' })
     };
   });
@@ -91,6 +98,7 @@ export default function App() {
   });
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [firebaseModalOpen, setFirebaseModalOpen] = useState(false);
+  const [fbConfigVersion, setFbConfigVersion] = useState(0);
   const [fbConfigText, setFbConfigText] = useState(() =>
     JSON.stringify(
       getSavedFirebaseConfig() || {
@@ -111,7 +119,7 @@ export default function App() {
   const [activeRoom, setActiveRoom] = useState(null);
   const [weekOffset, setWeekOffset] = useState(0);
   const weekDays = getWeekDays(weekOffset);
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = formatLocalIso(new Date());
   const [selectedDateIso, setSelectedDateIso] = useState(todayIso);
 
   const [meetings, setMeetings] = useState(() => {
@@ -154,12 +162,18 @@ export default function App() {
   const localVideoRef = useRef(null);
   const screenVideoRef = useRef(null);
   const callStartTimeRef = useRef(null);
+  const whiteboardIntervalRef = useRef(null);
 
-  const { remotePeers, broadcastState } = useWebRTC({
+  const handleIncomingChat = useCallback((msg) => {
+    setChatMessages((prev) => [...prev, msg]);
+  }, []);
+
+  const { remotePeers, broadcastState, sendChatMessage } = useWebRTC({
     roomId: activeRoom,
     localUser: user,
     localStream,
-    screenStream
+    screenStream,
+    onChatMessage: handleIncomingChat
   });
 
   useEffect(() => {
@@ -175,12 +189,16 @@ export default function App() {
     const { db, isConfigured } = getFirebaseServices();
     if (!isConfigured || !db) return;
     const q = query(collection(db, 'meetings'), orderBy('createdAt', 'desc'));
-    const unsub = onSnapshot(q, (snap) => {
-      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      if (list.length) setMeetings(list);
-    });
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs.map((d) => ({ ...d.data(), id: d.id }));
+        if (list.length) setMeetings(list);
+      },
+      () => {}
+    );
     return () => unsub();
-  }, []);
+  }, [fbConfigVersion]);
 
   const refreshDevices = useCallback(async () => {
     if (!navigator.mediaDevices?.enumerateDevices) return;
@@ -248,7 +266,14 @@ export default function App() {
         .join(' ');
       setCaptionText(transcript);
     };
-    recognition.start();
+    recognition.onerror = (event) => {
+      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+        setCaptionText('Subtitrlar uchun mikrofon ruxsati kerak.');
+      }
+    };
+    try {
+      recognition.start();
+    } catch {}
     return () => {
       try {
         recognition.stop();
@@ -256,8 +281,22 @@ export default function App() {
     };
   }, [captionsOn, activeRoom]);
 
+  const stopScreenAndWhiteboard = useCallback(() => {
+    if (whiteboardIntervalRef.current) {
+      clearInterval(whiteboardIntervalRef.current);
+      whiteboardIntervalRef.current = null;
+    }
+    setScreenStream((prev) => {
+      prev?.getTracks().forEach((t) => t.stop());
+      return null;
+    });
+  }, []);
+
   const enterRoom = async (code, title = 'Tezkor uchrashuv') => {
-    const cleanCode = code.trim().replace(/^https?:\/\/[^/]+\//, '');
+    const cleanCode = code
+      .trim()
+      .replace(/^https?:\/\/[^/]+\//, '')
+      .replace(/[/?#]+/g, '-');
     if (!cleanCode) return;
     callStartTimeRef.current = Date.now();
     setActiveRoom(cleanCode);
@@ -285,12 +324,12 @@ export default function App() {
 
   const leaveRoom = () => {
     localStream?.getTracks().forEach((t) => t.stop());
-    screenStream?.getTracks().forEach((t) => t.stop());
+    stopScreenAndWhiteboard();
     setLocalStream(null);
-    setScreenStream(null);
     setActiveRoom(null);
     setSidePanel(null);
     setHandRaised(false);
+    setChatMessages([]);
   };
 
   const handleToggleMic = () => {
@@ -312,6 +351,7 @@ export default function App() {
   };
 
   const handleStartWhiteboardShare = () => {
+    stopScreenAndWhiteboard();
     const canvas = document.createElement('canvas');
     canvas.width = 1280;
     canvas.height = 720;
@@ -339,8 +379,14 @@ export default function App() {
 
     draw();
     const interval = setInterval(draw, 500);
+    whiteboardIntervalRef.current = interval;
     const stream = canvas.captureStream(15);
-    stream.getVideoTracks()[0].onended = () => clearInterval(interval);
+    stream.getVideoTracks()[0].onended = () => {
+      if (whiteboardIntervalRef.current === interval) {
+        clearInterval(interval);
+        whiteboardIntervalRef.current = null;
+      }
+    };
     setScreenStream(stream);
     broadcastState({ isScreenSharing: true });
     setMediaNotice('Interaktiv taqdimot ekrani WebRTC orqali ulashildi.');
@@ -348,8 +394,7 @@ export default function App() {
 
   const handleToggleScreenShare = async () => {
     if (screenStream) {
-      screenStream.getTracks().forEach((t) => t.stop());
-      setScreenStream(null);
+      stopScreenAndWhiteboard();
       broadcastState({ isScreenSharing: false });
       return;
     }
@@ -401,6 +446,14 @@ export default function App() {
     };
     setMeetings((prev) => [item, ...prev]);
     setNewMeetingTitle('');
+
+    const { db, isConfigured } = getFirebaseServices();
+    if (isConfigured && db) {
+      addDoc(collection(db, 'meetings'), {
+        ...item,
+        createdAt: serverTimestamp()
+      }).catch(() => {});
+    }
   };
 
   const handleAskAI = () => {
@@ -426,7 +479,7 @@ export default function App() {
             <span className="font-semibold tracking-wide">{activeRoom}</span>
             <button
               onClick={() => {
-                navigator.clipboard?.writeText(activeRoom);
+                navigator.clipboard?.writeText(activeRoom).catch(() => {});
                 setCopiedCode(true);
                 setTimeout(() => setCopiedCode(false), 1800);
               }}
@@ -548,7 +601,9 @@ export default function App() {
                     onSubmit={(e) => {
                       e.preventDefault();
                       if (!chatInput.trim()) return;
-                      setChatMessages((prev) => [...prev, { sender: user.name, text: chatInput }]);
+                      const text = chatInput.trim();
+                      setChatMessages((prev) => [...prev, { sender: user.name, text }]);
+                      sendChatMessage(text);
                       setChatInput('');
                     }}
                     className="flex gap-2 pt-2"
@@ -911,6 +966,7 @@ export default function App() {
                   try {
                     const parsed = JSON.parse(fbConfigText);
                     saveFirebaseConfig(parsed);
+                    setFbConfigVersion((v) => v + 1);
                     setFirebaseModalOpen(false);
                   } catch {
                     alert("Noto'g'ri JSON format!");

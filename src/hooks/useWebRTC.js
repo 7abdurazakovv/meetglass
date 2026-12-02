@@ -18,9 +18,20 @@ const ICE_SERVERS = {
   ]
 };
 
-export function useWebRTC({ roomId, localUser, localStream, screenStream }) {
+export function useWebRTC({ roomId, localUser, localStream, screenStream, onChatMessage }) {
   const [remotePeers, setRemotePeers] = useState({});
   const peersRef = useRef({});
+  const localStreamRef = useRef(localStream);
+  const screenStreamRef = useRef(screenStream);
+  const localUserRef = useRef(localUser);
+  const onChatMessageRef = useRef(onChatMessage);
+  const sendSignalRef = useRef(null);
+
+  localStreamRef.current = localStream;
+  screenStreamRef.current = screenStream;
+  localUserRef.current = localUser;
+  onChatMessageRef.current = onChatMessage;
+
   const clientIdRef = useRef(
     typeof crypto !== 'undefined' && crypto.randomUUID
       ? crypto.randomUUID()
@@ -28,55 +39,104 @@ export function useWebRTC({ roomId, localUser, localStream, screenStream }) {
   );
 
   const getActiveOutgoingVideoTrack = useCallback(() => {
-    const scrTrack = screenStream?.getVideoTracks?.()?.[0];
+    const scrTrack = screenStreamRef.current?.getVideoTracks?.()?.[0];
     if (scrTrack && scrTrack.readyState === 'live') return scrTrack;
-    const camTrack = localStream?.getVideoTracks?.()?.[0];
+    const camTrack = localStreamRef.current?.getVideoTracks?.()?.[0];
     if (camTrack && camTrack.readyState === 'live') return camTrack;
     return null;
-  }, [localStream, screenStream]);
+  }, []);
 
-  const replaceOutgoingVideoTrack = useCallback((newVideoTrack) => {
-    Object.values(peersRef.current).forEach(({ pc }) => {
+  // Sync changed audio/video/screen tracks to existing peers without tearing down connections
+  useEffect(() => {
+    const activeVideoTrack = getActiveOutgoingVideoTrack();
+    const activeAudioTrack = localStream?.getAudioTracks?.()?.[0] || null;
+    const videoStream = screenStream || localStream || new MediaStream();
+
+    Object.entries(peersRef.current).forEach(async ([remoteId, entry]) => {
+      const { pc } = entry;
       if (!pc || pc.connectionState === 'closed') return;
-      const videoSender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
-      if (videoSender && newVideoTrack) {
-        videoSender.replaceTrack(newVideoTrack).catch(() => {});
-      } else if (newVideoTrack && localStream) {
+
+      let needsRenegotiation = false;
+      const senders = pc.getSenders();
+      const videoSender = entry.videoSender || senders.find((s) => s.track?.kind === 'video');
+      const audioSender = entry.audioSender || senders.find((s) => s.track?.kind === 'audio');
+
+      if (videoSender) {
+        entry.videoSender = videoSender;
+        if (videoSender.track !== activeVideoTrack) {
+          videoSender.replaceTrack(activeVideoTrack).catch(() => {});
+        }
+      } else if (activeVideoTrack) {
         try {
-          pc.addTrack(newVideoTrack, localStream);
+          entry.videoSender = pc.addTrack(activeVideoTrack, videoStream);
+          needsRenegotiation = true;
+        } catch {}
+      }
+
+      if (audioSender) {
+        entry.audioSender = audioSender;
+        if (audioSender.track !== activeAudioTrack) {
+          audioSender.replaceTrack(activeAudioTrack).catch(() => {});
+        }
+      } else if (activeAudioTrack && localStream) {
+        try {
+          entry.audioSender = pc.addTrack(activeAudioTrack, localStream);
+          needsRenegotiation = true;
+        } catch {}
+      }
+
+      if (needsRenegotiation && pc.signalingState === 'stable' && sendSignalRef.current) {
+        try {
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          await sendSignalRef.current(remoteId, {
+            type: 'offer',
+            sdp: { type: pc.localDescription.type, sdp: pc.localDescription.sdp }
+          });
         } catch {}
       }
     });
-  }, [localStream]);
+  }, [screenStream, localStream, getActiveOutgoingVideoTrack]);
 
   useEffect(() => {
-    const activeTrack = getActiveOutgoingVideoTrack();
-    if (activeTrack) {
-      replaceOutgoingVideoTrack(activeTrack);
-    }
-  }, [screenStream, localStream, getActiveOutgoingVideoTrack, replaceOutgoingVideoTrack]);
-
-  useEffect(() => {
-    if (!roomId || !localUser) return;
+    if (!roomId || !localUserRef.current) return;
     const selfId = clientIdRef.current;
+    const sessionStartMs = Date.now();
     const { db, isConfigured } = getFirebaseServices();
     const channel = typeof BroadcastChannel !== 'undefined'
       ? new BroadcastChannel(`meet-liquid-room-${roomId}`)
       : null;
 
     const sendSignal = async (targetId, payload) => {
+      const msg = {
+        from: selfId,
+        to: targetId,
+        user: localUserRef.current,
+        ts: Date.now(),
+        ...payload
+      };
       if (channel) {
-        channel.postMessage({ from: selfId, to: targetId, user: localUser, ...payload });
+        try {
+          channel.postMessage(msg);
+        } catch {}
       }
       if (isConfigured && db) {
         try {
           await addDoc(collection(db, 'rooms', roomId, 'signals'), {
-            from: selfId,
-            to: targetId,
-            user: localUser,
-            ...payload,
+            ...msg,
             createdAt: serverTimestamp()
           });
+        } catch {}
+      }
+    };
+    sendSignalRef.current = sendSignal;
+
+    const flushCandidates = async (entry) => {
+      if (!entry?.pc?.remoteDescription || !entry.pendingCandidates.length) return;
+      const queued = entry.pendingCandidates.splice(0, entry.pendingCandidates.length);
+      for (const candidate of queued) {
+        try {
+          await entry.pc.addIceCandidate(new RTCIceCandidate(candidate));
         } catch {}
       }
     };
@@ -88,17 +148,32 @@ export function useWebRTC({ roomId, localUser, localStream, screenStream }) {
 
       const pc = new RTCPeerConnection(ICE_SERVERS);
       const remoteStream = new MediaStream();
+      const entry = {
+        pc,
+        stream: remoteStream,
+        pendingCandidates: [],
+        audioSender: null,
+        videoSender: null
+      };
 
-      const audioTrack = localStream?.getAudioTracks?.()?.[0];
+      const audioTrack = localStreamRef.current?.getAudioTracks?.()?.[0];
       const videoTrack = getActiveOutgoingVideoTrack();
-      const baseStream = localStream || new MediaStream();
+      const baseStream = localStreamRef.current || screenStreamRef.current || new MediaStream();
 
-      if (audioTrack) pc.addTrack(audioTrack, baseStream);
-      if (videoTrack) pc.addTrack(videoTrack, baseStream);
+      if (audioTrack) {
+        entry.audioSender = pc.addTrack(audioTrack, baseStream);
+      }
+      if (videoTrack) {
+        entry.videoSender = pc.addTrack(videoTrack, screenStreamRef.current || baseStream);
+      }
 
       pc.ontrack = (event) => {
-        event.streams?.[0]?.getTracks().forEach((track) => remoteStream.addTrack(track));
-        if (event.track) remoteStream.addTrack(event.track);
+        const tracks = event.streams?.[0]?.getTracks() || (event.track ? [event.track] : []);
+        tracks.forEach((track) => {
+          if (!remoteStream.getTracks().some((t) => t.id === track.id)) {
+            remoteStream.addTrack(track);
+          }
+        });
         setRemotePeers((prev) => ({
           ...prev,
           [remoteId]: {
@@ -128,7 +203,7 @@ export function useWebRTC({ roomId, localUser, localStream, screenStream }) {
         }
       };
 
-      peersRef.current[remoteId] = { pc, stream: remoteStream };
+      peersRef.current[remoteId] = entry;
       setRemotePeers((prev) => ({
         ...prev,
         [remoteId]: {
@@ -146,52 +221,72 @@ export function useWebRTC({ roomId, localUser, localStream, screenStream }) {
     const handleSignal = async (msg) => {
       if (!msg || msg.from === selfId) return;
       if (msg.to && msg.to !== selfId && msg.to !== 'all') return;
+      if (msg.ts && msg.ts < sessionStartMs - 5000) return;
 
-      if (msg.type === 'join') {
-        const pc = createPeer(msg.from, msg.user);
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        await sendSignal(msg.from, { type: 'offer', sdp: offer });
-      } else if (msg.type === 'offer') {
-        const pc = createPeer(msg.from, msg.user);
-        await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-        await sendSignal(msg.from, { type: 'answer', sdp: answer });
-      } else if (msg.type === 'answer') {
-        const pc = peersRef.current[msg.from]?.pc;
-        if (pc && pc.signalingState !== 'stable') {
+      try {
+        if (msg.type === 'join') {
+          const pc = createPeer(msg.from, msg.user);
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          await sendSignal(msg.from, {
+            type: 'offer',
+            sdp: { type: pc.localDescription.type, sdp: pc.localDescription.sdp }
+          });
+        } else if (msg.type === 'offer') {
+          const pc = createPeer(msg.from, msg.user);
+          const entry = peersRef.current[msg.from];
           await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
-        }
-      } else if (msg.type === 'ice' && msg.candidate) {
-        const pc = peersRef.current[msg.from]?.pc;
-        if (pc) {
-          try {
-            await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
-          } catch {}
-        }
-      } else if (msg.type === 'state') {
-        setRemotePeers((prev) => {
-          if (!prev[msg.from]) return prev;
-          return {
-            ...prev,
-            [msg.from]: {
-              ...prev[msg.from],
-              handRaised: msg.handRaised ?? prev[msg.from].handRaised,
-              isScreenSharing: msg.isScreenSharing ?? prev[msg.from].isScreenSharing
+          await flushCandidates(entry);
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          await sendSignal(msg.from, {
+            type: 'answer',
+            sdp: { type: pc.localDescription.type, sdp: pc.localDescription.sdp }
+          });
+        } else if (msg.type === 'answer') {
+          const entry = peersRef.current[msg.from];
+          const pc = entry?.pc;
+          if (pc && pc.signalingState !== 'stable') {
+            await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+            await flushCandidates(entry);
+          }
+        } else if (msg.type === 'ice' && msg.candidate) {
+          const entry = peersRef.current[msg.from];
+          if (entry?.pc) {
+            if (entry.pc.remoteDescription) {
+              await entry.pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+            } else {
+              entry.pendingCandidates.push(msg.candidate);
             }
-          };
-        });
-      } else if (msg.type === 'leave') {
-        const entry = peersRef.current[msg.from];
-        if (entry?.pc) entry.pc.close();
-        delete peersRef.current[msg.from];
-        setRemotePeers((prev) => {
-          const copy = { ...prev };
-          delete copy[msg.from];
-          return copy;
-        });
-      }
+          }
+        } else if (msg.type === 'state') {
+          setRemotePeers((prev) => {
+            if (!prev[msg.from]) return prev;
+            return {
+              ...prev,
+              [msg.from]: {
+                ...prev[msg.from],
+                handRaised: msg.handRaised ?? prev[msg.from].handRaised,
+                isScreenSharing: msg.isScreenSharing ?? prev[msg.from].isScreenSharing
+              }
+            };
+          });
+        } else if (msg.type === 'chat' && msg.text) {
+          onChatMessageRef.current?.({
+            sender: msg.user?.name || 'Ishtirokchi',
+            text: msg.text
+          });
+        } else if (msg.type === 'leave') {
+          const entry = peersRef.current[msg.from];
+          if (entry?.pc) entry.pc.close();
+          delete peersRef.current[msg.from];
+          setRemotePeers((prev) => {
+            const copy = { ...prev };
+            delete copy[msg.from];
+            return copy;
+          });
+        }
+      } catch {}
     };
 
     if (channel) {
@@ -201,25 +296,30 @@ export function useWebRTC({ roomId, localUser, localStream, screenStream }) {
     let unsubSignals = null;
     if (isConfigured && db) {
       setDoc(doc(db, 'rooms', roomId, 'participants', selfId), {
-        user: localUser,
+        user: localUserRef.current,
         joinedAt: serverTimestamp()
       }).catch(() => {});
 
       const seen = new Set();
-      unsubSignals = onSnapshot(collection(db, 'rooms', roomId, 'signals'), (snap) => {
-        snap.docChanges().forEach((change) => {
-          if (change.type === 'added' && !seen.has(change.doc.id)) {
-            seen.add(change.doc.id);
-            handleSignal(change.doc.data());
-          }
-        });
-      });
+      unsubSignals = onSnapshot(
+        collection(db, 'rooms', roomId, 'signals'),
+        (snap) => {
+          snap.docChanges().forEach((change) => {
+            if (change.type === 'added' && !seen.has(change.doc.id)) {
+              seen.add(change.doc.id);
+              handleSignal(change.doc.data());
+            }
+          });
+        },
+        () => {}
+      );
     }
 
     sendSignal('all', { type: 'join' });
 
     return () => {
       sendSignal('all', { type: 'leave' });
+      sendSignalRef.current = null;
       if (channel) channel.close();
       if (unsubSignals) unsubSignals();
       if (isConfigured && db) {
@@ -229,20 +329,23 @@ export function useWebRTC({ roomId, localUser, localStream, screenStream }) {
       peersRef.current = {};
       setRemotePeers({});
     };
-  }, [roomId, localUser, localStream, getActiveOutgoingVideoTrack]);
+  }, [roomId, getActiveOutgoingVideoTrack]);
 
   const broadcastState = useCallback(
     (statePayload) => {
-      if (!roomId) return;
-      const selfId = clientIdRef.current;
-      if (typeof BroadcastChannel !== 'undefined') {
-        const ch = new BroadcastChannel(`meet-liquid-room-${roomId}`);
-        ch.postMessage({ from: selfId, to: 'all', type: 'state', ...statePayload });
-        ch.close();
-      }
+      if (!roomId || !sendSignalRef.current) return;
+      sendSignalRef.current('all', { type: 'state', ...statePayload });
     },
     [roomId]
   );
 
-  return { remotePeers, broadcastState, clientId: clientIdRef.current };
+  const sendChatMessage = useCallback(
+    (text) => {
+      if (!roomId || !sendSignalRef.current || !text.trim()) return;
+      sendSignalRef.current('all', { type: 'chat', text: text.trim() });
+    },
+    [roomId]
+  );
+
+  return { remotePeers, broadcastState, sendChatMessage, clientId: clientIdRef.current };
 }
